@@ -28,6 +28,7 @@ use databend_storages_common_cache::Pool;
 use databend_storages_common_cache::auto_max_bytes;
 use databend_storages_common_cache::cached_bytes;
 use databend_storages_common_cache::disk::disk_file::TMP_SUFFIX;
+use databend_storages_common_cache::disk::disk_writer::WriterOptions;
 use databend_storages_common_cache::kinds::bloom;
 use databend_storages_common_cache::kinds::column;
 use databend_storages_common_cache::kinds::inverted;
@@ -529,33 +530,38 @@ async fn test_concurrent_use_keeps_entries_and_files_consistent() {
     assert_eq!(cache.stats().dropped_io_error, 0);
 }
 
-/// The restart scan running while entries are written: nothing is counted twice, and the
-/// index matches the files.
+/// Keep all nine keys within the data pool so eviction cannot race the restart scan.
+/// Keys 3..6 overlap: whether reload or put wins, each key must be indexed once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn test_reload_while_writing() {
     let dir = TempDir::new().unwrap();
+    // Host disk pressure must not evict entries in either generation.
+    let open = || {
+        let mut writer = WriterOptions::new(false);
+        writer.over_watermark = |_, _| false;
+        DiskCache::with_writer(dir.path(), MAX_BYTES, CAPS, writer).unwrap()
+    };
     {
-        let cache = cache(&dir);
-        for i in 0..24 {
+        let cache = open();
+        for i in 0..6 {
             cache.put(data(), &stress_key(i), stress_value(i)).await;
         }
         wait_for(|| cache.stats().queued_bytes == 0);
     }
-    let cache = Arc::new(cache(&dir));
+    let cache = Arc::new(open());
     let reload = {
         let cache = cache.clone();
         Thread::spawn(move || cache.reload_now())
     };
-    for i in 12..48 {
+    for i in 3..9 {
         cache.put(data(), &stress_key(i), stress_value(i)).await;
     }
     reload.join().unwrap();
     wait_for(|| cache.stats().queued_bytes == 0);
     assert_quiet_and_consistent(&cache, &dir);
-    for i in 0..48 {
-        if let Some(bytes) = cache.get(data(), &stress_key(i)).await {
-            assert_eq!(bytes, stress_value(i), "key {i}");
-        }
+    for i in 0..9 {
+        let bytes = cache.get(data(), &stress_key(i)).await;
+        assert_eq!(bytes, Some(stress_value(i)), "key {i}");
     }
 }
 
